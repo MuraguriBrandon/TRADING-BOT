@@ -1,0 +1,6 @@
+.venv/
+venv/
+ENV/
+config_local.py
+__pycache__/
+*.log
