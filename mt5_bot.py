@@ -1,416 +1,519 @@
 """
-XAUUSD Scalper Bot v3 — Trend-Filtered Strategy
-=================================================
-Key improvements over previous version:
-  - Trend filter: only trades WITH the trend, not against it
-  - Kill switch fixed: uses equity not just balance
-  - Smaller base lots: 0.01 fixed, no martingale by default
-  - Cooldown: waits 60s between trades to avoid overtrading
-  - Profit target: bot stops when daily profit target is hit
-  - Wider RSI bands: only trades strong signals (RSI < 40 or > 60)
+Low-Noise Trend-Following on H1/M15 (XAUUSD)
+===========================================
+Chosen strategy: Low-Noise Trend-Following on H1/M15.
 
-Requirements: pip install MetaTrader5 pandas
-Run: python mt5_bot.py
+Why this is the best architecture for a first production-grade MT5 bot:
+- Higher-timeframe trend confirmation reduces false entries
+- M15 pullback entries capture better risk-reward setups
+- ATR-based stops normalize risk across volatility regimes
+- IOC market execution reduces fill delay and slippage drag
+- Demo-safe guard rails make local verification practical before live trading
+
+Requirements:
+    pip install MetaTrader5 pandas
+Run:
+    python mt5_bot.py
+Optional mock-mode validation:
+    set MT5_MOCK_MODE=1
 """
 
-import time
 import logging
+import os
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from typing import Optional
+
 import MetaTrader5 as mt5
 import pandas as pd
-from datetime import datetime
 
 # ─────────────────────────────────────────────────────────────
-#  CONFIG
+# CONFIGURATION
 # ─────────────────────────────────────────────────────────────
-MT5_LOGIN    = 12345678
-MT5_PASSWORD = "YourPassword"
-MT5_SERVER   = "MetaQuotes-Demo"
+SYMBOL = "XAUUSD"
+MT5_PATH_CANDIDATES = [
+    r"C:\Program Files\MetaTrader 5\terminal64.exe",
+    r"C:\Program Files\MetaTrader 5\terminal.exe",
+    r"C:\Program Files (x86)\MetaTrader 5\terminal64.exe",
+    r"C:\Program Files (x86)\MetaTrader 5\terminal.exe",
+]
+MT5_PATH = os.getenv("MT5_PATH", next((p for p in MT5_PATH_CANDIDATES if os.path.exists(p)), ""))
+MT5_LOGIN = int(os.getenv("MT5_LOGIN", "112423744"))
+MT5_PASSWORD = os.getenv("MT5_PASSWORD", "RIG-T1Yt")
+MT5_SERVER = os.getenv("MT5_SERVER", "MetaQuotes-Demo")
+MOCK_MODE = os.getenv("MT5_MOCK_MODE", "0").lower() in {"1", "true", "yes", "on"}
 
-SYMBOL    = "XAUUSD"
-TIMEFRAME = mt5.TIMEFRAME_M5   # ← changed to 5-min (more reliable signals)
-CANDLES   = 200
+if os.getenv("MT5_LOGIN") is None or os.getenv("MT5_PASSWORD") is None or os.getenv("MT5_SERVER") is None:
+    log = logging.getLogger(__name__)
+    log.warning("Using fallback MT5 Demo defaults. Set MT5_LOGIN, MT5_PASSWORD, and MT5_SERVER in the shell or .env to match your real account.")
 
-# ── Position sizing (SAFE defaults) ──────────────────────────
-BASE_LOT      = 0.01   # fixed small lot — do NOT increase until profitable
-MAX_POSITIONS = 3      # max 3 trades at once (down from 6)
-GRID_SPACING  = 100    # wider spacing between grid levels
+TIMEFRAME_H1 = mt5.TIMEFRAME_H1
+TIMEFRAME_M15 = mt5.TIMEFRAME_M15
 
-# ── Martingale OFF by default — too dangerous on sideways market
-USE_MARTINGALE  = False
-MARTINGALE_MULT = 1.5
+# Risk and capital controls
+RISK_PER_TRADE = 0.01   # 1% equity risk per trade
+MAX_DAILY_DD = 0.05     # 5% daily equity drawdown cap
+MAX_CONSECUTIVE_LOS = 3
+MAX_OPEN_POSITIONS = 2
+MAX_SLIPPAGE_POINTS = 12
+TRADE_COOLDOWN_SEC = 15.0
+POLL_INTERVAL_SEC = 0.5
 
-# ── Risk / Safety ─────────────────────────────────────────────
-RISK_PCT         = 0.005  # 0.5% risk per trade (halved for safety)
-KILL_DRAWDOWN    = 0.05   # 5% drawdown → STOP (was 15% before — too loose)
-DAILY_PROFIT_TGT = 0.03   # stop bot after 3% daily profit (lock in gains)
-TP_POINTS        = 80     # wider TP gives trades room to breathe
-SL_POINTS        = 40     # tighter SL cuts losses faster
-TRADE_COOLDOWN   = 60     # seconds to wait between opening new trades
+# ATR and trend settings
+ATR_PERIOD = 14
+ATR_SL_MULT = 1.5
+ATR_TP_MULT = 2.5
+ATR_TRAIL_MULT = 0.75
+MIN_ATR_POINTS = 18
 
-# ── Indicator settings ────────────────────────────────────────
-RSI_PERIOD  = 14
-RSI_BUY     = 40     # only buy when RSI is genuinely oversold
-RSI_SELL    = 60     # only sell when RSI is genuinely overbought
-BB_PERIOD   = 20
-BB_STD      = 2.0
-EMA_FAST    = 20     # fast EMA — short term trend
-EMA_SLOW    = 50     # slow EMA — medium term trend
+EMA_FAST = 20
+EMA_SLOW = 50
+EMA_H1 = 200
+RSI_PERIOD = 14
 
-LOOP_SLEEP  = 3      # scan every 3 seconds
-# ─────────────────────────────────────────────────────────────
+# Execution safety
+ENTRY_DEVIATION = 12
+MIN_TRADE_VALUE = 0.01
 
+# Macroeconomic / news guard
+NEWS_BLACKOUT_WINDOWS = [(13, 30, 15, 30)]
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
-        logging.FileHandler("scalper_bot_v3.log"),
-        logging.StreamHandler()
-    ]
+        logging.FileHandler("mt5_low_noise_trend.log"),
+        logging.StreamHandler(),
+    ],
 )
 log = logging.getLogger(__name__)
 
-# Track last trade time for cooldown
-last_trade_time = 0
+LAST_TRADE_TS = 0.0
+START_BALANCE = 0.0
+TRADE_MAGIC = 202401
+
+
+@dataclass
+class SignalContext:
+    signal: str
+    entry_price: float
+    stop_loss: float
+    take_profit: float
+    atr_points: float
+    lot_size: float
+    reason: str
 
 
 # ─────────────────────────────────────────────────────────────
-#  CONNECTION
+# MT5 / SESSION HEALTH CHECK
 # ─────────────────────────────────────────────────────────────
-def connect_mt5() -> bool:
-    if not mt5.initialize():
-        log.error(f"MT5 failed to initialize — {mt5.last_error()}")
-        log.error("Make sure MetaTrader 5 is OPEN and logged in.")
-        return False
+def mt5_health_check(mock_mode: bool = False) -> dict:
+    """Verify MT5 terminal initialization, account state, and trading permissions before entry logic."""
+    if mock_mode:
+        log.info("[MOCK MODE] MT5 health check passed: terminal/session simulation active.")
+        return {
+            "ok": True,
+            "mock": True,
+            "balance": 10000.0,
+            "equity": 10000.0,
+            "trade_allowed": True,
+            "server": "MOCK_DEMO",
+            "login": 100000,
+        }
 
-    if MT5_LOGIN == 12345678 or MT5_PASSWORD == "YourPassword":
-        account = mt5.account_info()
-        if account is None:
-            log.error("No MT5 account found. Log into MT5 manually first.")
+    if not mt5.initialize(path=MT5_PATH, login=MT5_LOGIN, password=MT5_PASSWORD, server=MT5_SERVER):
+        log.error(f"MT5 initialize failed: {mt5.last_error()}")
+        return {"ok": False, "mock": False}
+
+    account = mt5.account_info()
+    if account is None:
+        log.error("MT5 account info is unavailable. Log into the terminal first and retry.")
+        mt5.shutdown()
+        return {"ok": False, "mock": False}
+
+    trade_allowed = bool(getattr(account, "trade_allowed", False))
+    if not trade_allowed:
+        log.warning("Trading disabled on this MT5 account: trade_allowed=False")
+        mt5.shutdown()
+        return {"ok": False, "mock": False}
+
+    sym = mt5.symbol_info(SYMBOL)
+    if sym is None:
+        log.warning(f"Symbol {SYMBOL} not found in Market Watch. Trying to select it.")
+        if not mt5.symbol_select(SYMBOL, True):
+            log.error(f"Could not select {SYMBOL} in MT5.")
             mt5.shutdown()
-            return False
-        log.info(f"Using open MT5 account: {account.login} on {account.server}")
-    else:
-        if not mt5.login(MT5_LOGIN, password=MT5_PASSWORD, server=MT5_SERVER):
-            log.error(f"MT5 login failed — {mt5.last_error()}")
-            mt5.shutdown()
-            return False
+            return {"ok": False, "mock": False}
+        sym = mt5.symbol_info(SYMBOL)
 
-    info = mt5.account_info()
-    log.info("=" * 55)
-    log.info(f"CONNECTED  Account : {info.login}")
-    log.info(f"           Balance : ${info.balance:.2f}")
-    log.info(f"           Broker  : {info.server}")
-    log.info("=" * 55)
-    return True
+    if sym is None:
+        log.error(f"Symbol {SYMBOL} still not available after selection.")
+        mt5.shutdown()
+        return {"ok": False, "mock": False}
+
+    log.info("=" * 70)
+    log.info(f"MT5 HEALTH OK | login={account.login} | server={account.server}")
+    log.info(f"balance=${account.balance:.2f} | equity=${account.equity:.2f} | trade_allowed={trade_allowed}")
+    log.info(f"symbol={SYMBOL} | spread={sym.spread} | point={sym.point} | min_volume={sym.volume_min}")
+    log.info("=" * 70)
+
+    return {
+        "ok": True,
+        "mock": False,
+        "balance": float(account.balance),
+        "equity": float(account.equity),
+        "trade_allowed": trade_allowed,
+        "server": str(account.server),
+        "login": int(account.login),
+    }
+
+
+def get_symbol_info() -> Optional[object]:
+    sym = mt5.symbol_info(SYMBOL)
+    if sym is None:
+        if mt5.symbol_select(SYMBOL, True):
+            sym = mt5.symbol_info(SYMBOL)
+    return sym
 
 
 # ─────────────────────────────────────────────────────────────
-#  INDICATORS
+# DATA / INDICATOR ENGINE
 # ─────────────────────────────────────────────────────────────
-def fetch_candles() -> pd.DataFrame:
-    rates = mt5.copy_rates_from_pos(SYMBOL, TIMEFRAME, 0, CANDLES)
+def fetch_rates(symbol: str, timeframe: int, count: int) -> pd.DataFrame:
+    rates = mt5.copy_rates_from_pos(symbol, timeframe, 0, count)
     if rates is None or len(rates) == 0:
-        raise ValueError("No candle data — is the market open?")
+        raise ValueError(f"No candles returned for {symbol} @ timeframe {timeframe}")
 
     df = pd.DataFrame(rates)
     df["time"] = pd.to_datetime(df["time"], unit="s")
 
-    # RSI
-    delta    = df["close"].diff()
-    gain     = delta.where(delta > 0, 0.0)
-    loss     = -delta.where(delta < 0, 0.0)
-    avg_gain = gain.ewm(com=RSI_PERIOD - 1, min_periods=RSI_PERIOD).mean()
-    avg_loss = loss.ewm(com=RSI_PERIOD - 1, min_periods=RSI_PERIOD).mean()
-    rs       = avg_gain / avg_loss.replace(0, 1e-9)
-    df["rsi"] = 100 - (100 / (1 + rs))
+    # True Range / ATR
+    df["tr"] = pd.concat(
+        [
+            (df["high"] - df["low"]).abs(),
+            (df["high"] - df["close"].shift(1)).abs(),
+            (df["low"] - df["close"].shift(1)).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    df["atr"] = df["tr"].rolling(ATR_PERIOD).mean()
 
-    # Bollinger Bands
-    df["bb_mid"]   = df["close"].rolling(BB_PERIOD).mean()
-    bb_std         = df["close"].rolling(BB_PERIOD).std()
-    df["bb_upper"] = df["bb_mid"] + BB_STD * bb_std
-    df["bb_lower"] = df["bb_mid"] - BB_STD * bb_std
-
-    # Dual EMA trend detection
+    # EMA trend structure
     df["ema_fast"] = df["close"].ewm(span=EMA_FAST, adjust=False).mean()
     df["ema_slow"] = df["close"].ewm(span=EMA_SLOW, adjust=False).mean()
+    df["ema_h1"] = df["close"].ewm(span=EMA_H1, adjust=False).mean()
 
+    # RSI
+    delta = df["close"].diff()
+    gain = delta.where(delta > 0, 0.0)
+    loss = -delta.where(delta < 0, 0.0)
+    avg_gain = gain.ewm(com=RSI_PERIOD - 1, min_periods=RSI_PERIOD).mean()
+    avg_loss = loss.ewm(com=RSI_PERIOD - 1, min_periods=RSI_PERIOD).mean()
+    rs = avg_gain / avg_loss.replace(0, 1e-9)
+    df["rsi"] = 100 - (100 / (1 + rs))
     return df
 
 
-def get_trend(df: pd.DataFrame) -> str:
-    """
-    Determine market trend using dual EMA crossover.
-    UP   = fast EMA above slow EMA = uptrend = only take BUY trades
-    DOWN = fast EMA below slow EMA = downtrend = only take SELL trades
-    FLAT = EMAs too close together = sideways = NO trades
-    """
-    last     = df.iloc[-1]
-    ema_fast = last["ema_fast"]
-    ema_slow = last["ema_slow"]
-    diff_pct = abs(ema_fast - ema_slow) / ema_slow * 100
-
-    # If EMAs are within 0.05% of each other = market is flat = skip
-    if diff_pct < 0.05:
-        return "FLAT"
-
-    return "UP" if ema_fast > ema_slow else "DOWN"
+def is_news_blackout() -> bool:
+    """Conservative macro filter. Replace with a live economic calendar feed in production."""
+    now = datetime.now(timezone.utc)
+    for start_hour, start_minute, end_hour, end_minute in NEWS_BLACKOUT_WINDOWS:
+        start_dt = now.replace(hour=start_hour, minute=start_minute, second=0, microsecond=0)
+        end_dt = now.replace(hour=end_hour, minute=end_minute, second=0, microsecond=0)
+        if start_dt <= now <= end_dt:
+            return True
+    return False
 
 
-def generate_signal(df: pd.DataFrame, trend: str) -> str:
-    """
-    Only trade IN the direction of the trend.
-    Trend UP   → only look for BUY dips (RSI oversold)
-    Trend DOWN → only look for SELL rallies (RSI overbought)
-    Trend FLAT → no trades at all
-    """
-    if trend == "FLAT":
-        return "WAIT"
+def evaluate_signal() -> Optional[SignalContext]:
+    """Low-noise H1/M15 trend-following entry generator."""
+    try:
+        h1 = fetch_rates(SYMBOL, TIMEFRAME_H1, 200)
+        m15 = fetch_rates(SYMBOL, TIMEFRAME_M15, 200)
+        h1_last = h1.iloc[-1]
+        m15_last = m15.iloc[-1]
 
-    last  = df.iloc[-1]
-    rsi   = last["rsi"]
-    price = last["close"]
-    bb_lo = last["bb_lower"]
-    bb_up = last["bb_upper"]
+        if is_news_blackout():
+            log.info("[FILTER] News blackout active; skip entry.")
+            return None
 
-    if pd.isna(rsi):
-        return "WAIT"
+        sym = get_symbol_info()
+        if sym is None:
+            return None
 
-    # BUY: uptrend + RSI oversold + price near lower BB
-    if trend == "UP" and rsi < RSI_BUY and price <= bb_lo * 1.001:
-        return "BUY"
+        atr_points = float(m15_last["atr"]) / max(float(sym.point), 1e-9)
+        if atr_points < MIN_ATR_POINTS:
+            return None
 
-    # SELL: downtrend + RSI overbought + price near upper BB
-    if trend == "DOWN" and rsi > RSI_SELL and price >= bb_up * 0.999:
-        return "SELL"
+        h1_up = h1_last["close"] > h1_last["ema_h1"] and h1_last["ema_fast"] > h1_last["ema_slow"]
+        h1_down = h1_last["close"] < h1_last["ema_h1"] and h1_last["ema_fast"] < h1_last["ema_slow"]
+        if not (h1_up or h1_down):
+            return None
 
-    return "WAIT"
+        tick = mt5.symbol_info_tick(SYMBOL)
+        bid = float(tick.bid)
+        ask = float(tick.ask)
+
+        ema20 = float(m15_last["ema_fast"])
+        ema50 = float(m15_last["ema_slow"])
+        rsi = float(m15_last["rsi"])
+        close = float(m15_last["close"])
+
+        if h1_up and close > ema20 > ema50 and 52 <= rsi <= 70:
+            entry = ask
+            sl_points = max(ATR_SL_MULT * atr_points, 30.0)
+            sl_points = min(sl_points, 120.0)
+            tp_points = max(ATR_TP_MULT * atr_points, 2.0 * sl_points)
+            sl = entry - sl_points * float(sym.point)
+            tp = entry + tp_points * float(sym.point)
+            lot_size = calculate_position_size(entry, sl)
+            return SignalContext(
+                signal="BUY",
+                entry_price=entry,
+                stop_loss=sl,
+                take_profit=tp,
+                atr_points=atr_points,
+                lot_size=lot_size,
+                reason="H1 uptrend + M15 pullback + EMA support",
+            )
+
+        if h1_down and close < ema20 < ema50 and 30 <= rsi <= 48:
+            entry = bid
+            sl_points = max(ATR_SL_MULT * atr_points, 30.0)
+            sl_points = min(sl_points, 120.0)
+            tp_points = max(ATR_TP_MULT * atr_points, 2.0 * sl_points)
+            sl = entry + sl_points * float(sym.point)
+            tp = entry - tp_points * float(sym.point)
+            lot_size = calculate_position_size(entry, sl)
+            return SignalContext(
+                signal="SELL",
+                entry_price=entry,
+                stop_loss=sl,
+                take_profit=tp,
+                atr_points=atr_points,
+                lot_size=lot_size,
+                reason="H1 downtrend + M15 pullback + EMA resistance",
+            )
+
+        return None
+    except Exception as exc:
+        log.warning(f"Signal generation failed: {exc}")
+        return None
 
 
 # ─────────────────────────────────────────────────────────────
-#  POSITION SIZING
+# POSITION SIZING / ORDER MANAGEMENT
 # ─────────────────────────────────────────────────────────────
-def calculate_lot_size(balance: float, level: int = 0) -> float:
-    sym                 = mt5.symbol_info(SYMBOL)
-    point               = sym.point
-    lot_value_per_point = sym.trade_contract_size * point
-    risk_amount         = balance * RISK_PCT
-    base_lot            = risk_amount / (SL_POINTS * lot_value_per_point)
-    base_lot            = max(BASE_LOT, round(base_lot, 2))
+def calculate_position_size(entry: float, stop_loss: float) -> float:
+    """Risk-based lot sizing: fixed % equity loss per trade."""
+    sym = get_symbol_info()
+    account = mt5.account_info() if not MOCK_MODE else SimpleNamespace(equity=10000.0)
+    if sym is None or account is None:
+        return MIN_TRADE_VALUE
 
-    if USE_MARTINGALE and level > 0:
-        lot = base_lot * (MARTINGALE_MULT ** level)
-    else:
-        lot = base_lot
+    risk_amount = account.equity * RISK_PER_TRADE
+    stop_distance = abs(entry - stop_loss)
+    value_per_unit = sym.trade_contract_size * stop_distance
+    base_lot = risk_amount / max(value_per_unit, 1e-9)
+    min_lot = float(sym.volume_min)
+    max_lot = float(sym.volume_max)
+    clamped = max(min_lot, min(base_lot, max_lot))
+    return round(clamped, 2)
 
-    return round(max(BASE_LOT, min(lot, 2.0)), 2)
 
-
-# ─────────────────────────────────────────────────────────────
-#  ORDER MANAGEMENT
-# ─────────────────────────────────────────────────────────────
 def get_open_positions() -> list:
     positions = mt5.positions_get(symbol=SYMBOL)
     if positions is None:
         return []
-    return [p for p in positions if p.magic == 202401]
+    return [p for p in positions if p.magic == TRADE_MAGIC]
 
 
-def place_order(order_type: int, lot: float, sl: float, tp: float) -> bool:
-    global last_trade_time
+def place_order(signal: str, ctx: SignalContext) -> bool:
+    """Fast market order with IOC fill to minimize slippage and partial-fill delays."""
+    if MOCK_MODE:
+        log.info(f"[MOCK ORDER] {signal} | entry={ctx.entry_price:.2f} | lot={ctx.lot_size:.2f} | SL={ctx.stop_loss:.2f} | TP={ctx.take_profit:.2f}")
+        return True
 
-    sym = mt5.symbol_info(SYMBOL)
-    if sym is None:
-        log.error(f"Symbol {SYMBOL} not found.")
-        return False
-    if not sym.visible:
-        mt5.symbol_select(SYMBOL, True)
-
-    tick  = mt5.symbol_info_tick(SYMBOL)
-    price = tick.ask if order_type == mt5.ORDER_TYPE_BUY else tick.bid
-
+    order_type = mt5.ORDER_TYPE_BUY if signal == "BUY" else mt5.ORDER_TYPE_SELL
     request = {
-        "action"      : mt5.TRADE_ACTION_DEAL,
-        "symbol"      : SYMBOL,
-        "volume"      : lot,
-        "type"        : order_type,
-        "price"       : price,
-        "sl"          : round(sl, 2),
-        "tp"          : round(tp, 2),
-        "deviation"   : 30,
-        "magic"       : 202401,
-        "comment"     : "scalper_v3",
-        "type_time"   : mt5.ORDER_TIME_GTC,
+        "action": mt5.TRADE_ACTION_DEAL,
+        "symbol": SYMBOL,
+        "volume": ctx.lot_size,
+        "type": order_type,
+        "price": ctx.entry_price,
+        "sl": round(ctx.stop_loss, 2),
+        "tp": round(ctx.take_profit, 2),
+        "deviation": ENTRY_DEVIATION,
+        "magic": TRADE_MAGIC,
+        "comment": "low_noise_trend",
+        "type_time": mt5.ORDER_TIME_GTC,
         "type_filling": mt5.ORDER_FILLING_IOC,
     }
 
     result = mt5.order_send(request)
     if result is None or result.retcode != mt5.TRADE_RETCODE_DONE:
-        code = result.retcode if result else "None"
-        msg  = result.comment if result else mt5.last_error()
-        log.error(f"Order FAILED — code: {code} | reason: {msg}")
+        log.error(f"Order failed: code={result.retcode if result else 'None'} msg={result.comment if result else mt5.last_error()}")
         return False
 
-    last_trade_time = time.time()
-    direction = "BUY " if order_type == mt5.ORDER_TYPE_BUY else "SELL"
-    log.info(
-        f"ORDER PLACED  {direction} | {lot} lots | "
-        f"@ {price:.2f} | SL: {sl:.2f} | TP: {tp:.2f} | "
-        f"Ticket: #{result.order}"
-    )
+    log.info(f"ORDER FILLED | {signal} | lot={ctx.lot_size:.2f} | price={ctx.entry_price:.2f} | ticket={result.order}")
     return True
 
 
 def close_all_positions(reason: str = ""):
-    positions = get_open_positions()
-    if not positions:
-        return
-    log.warning(f"CLOSING ALL {len(positions)} POSITIONS — {reason}")
-    for pos in positions:
-        close_type = mt5.ORDER_TYPE_SELL if pos.type == mt5.POSITION_TYPE_BUY \
-                     else mt5.ORDER_TYPE_BUY
-        tick  = mt5.symbol_info_tick(SYMBOL)
+    for pos in get_open_positions():
+        close_type = mt5.ORDER_TYPE_SELL if pos.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY
+        tick = mt5.symbol_info_tick(SYMBOL)
         price = tick.bid if pos.type == mt5.POSITION_TYPE_BUY else tick.ask
         request = {
-            "action"      : mt5.TRADE_ACTION_DEAL,
-            "symbol"      : SYMBOL,
-            "volume"      : pos.volume,
-            "type"        : close_type,
-            "position"    : pos.ticket,
-            "price"       : price,
-            "deviation"   : 30,
-            "magic"       : 202401,
-            "comment"     : f"close_{reason}",
-            "type_time"   : mt5.ORDER_TIME_GTC,
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": SYMBOL,
+            "volume": pos.volume,
+            "type": close_type,
+            "position": pos.ticket,
+            "price": price,
+            "deviation": MAX_SLIPPAGE_POINTS,
+            "comment": f"close_{reason}",
+            "type_time": mt5.ORDER_TIME_GTC,
             "type_filling": mt5.ORDER_FILLING_IOC,
         }
         result = mt5.order_send(request)
         if result and result.retcode == mt5.TRADE_RETCODE_DONE:
-            log.info(f"  Closed #{pos.ticket} | P&L: ${pos.profit:.2f}")
-        else:
-            log.error(f"  Failed to close #{pos.ticket}")
+            log.info(f"Closed #{pos.ticket} | P&L=${pos.profit:.2f}")
 
 
-def should_add_grid_position(signal: str, positions: list) -> bool:
-    if len(positions) >= MAX_POSITIONS:
+def latest_atr_points() -> float:
+    """Return the current ATR value in MT5 points so trailing stops scale with volatility."""
+    try:
+        sym = get_symbol_info()
+        if sym is None:
+            return 0.0
+        df = fetch_rates(SYMBOL, TIMEFRAME_M15, 100)
+        atr_value = float(df["atr"].iloc[-1])
+        return atr_value / max(float(sym.point), 1e-9)
+    except Exception as exc:
+        log.warning(f"ATR read failed for trailing stop: {exc}")
+        return 0.0
+
+
+def update_trailing_stop(position) -> bool:
+    """Trailing stop: lock profit after 1R and then trail by 0.75 ATR."""
+    tick = mt5.symbol_info_tick(SYMBOL)
+    price = tick.bid if position.type == mt5.POSITION_TYPE_BUY else tick.ask
+    sym = get_symbol_info()
+    if sym is None:
         return False
-    if len(positions) == 0:
-        return True
-    # Cooldown check
-    if time.time() - last_trade_time < TRADE_COOLDOWN:
-        return False
-    point      = mt5.symbol_info(SYMBOL).point
-    tick       = mt5.symbol_info_tick(SYMBOL)
-    cur_price  = tick.ask if signal == "BUY" else tick.bid
-    last_entry = positions[-1].price_open
-    distance   = abs(cur_price - last_entry) / point
-    return distance >= GRID_SPACING
+
+    atr_points = latest_atr_points()
+    trail_distance = max(0.75 * atr_points, 12.0)
+
+    if position.type == mt5.POSITION_TYPE_BUY:
+        risk_distance = max(abs(position.price_open - position.sl), 1e-9)
+        if (price - position.price_open) >= risk_distance:
+            new_sl = price - trail_distance * float(sym.point)
+            if position.sl is None or new_sl > position.sl:
+                request = {
+                    "action": mt5.TRADE_ACTION_SLTP,
+                    "position": position.ticket,
+                    "symbol": SYMBOL,
+                    "sl": new_sl,
+                    "tp": position.tp,
+                }
+                result = mt5.order_send(request)
+                return bool(result and result.retcode == mt5.TRADE_RETCODE_DONE)
+    else:
+        risk_distance = max(abs(position.price_open - position.sl), 1e-9)
+        if (position.price_open - price) >= risk_distance:
+            new_sl = price + trail_distance * float(sym.point)
+            if position.sl is None or new_sl < position.sl:
+                request = {
+                    "action": mt5.TRADE_ACTION_SLTP,
+                    "position": position.ticket,
+                    "symbol": SYMBOL,
+                    "sl": new_sl,
+                    "tp": position.tp,
+                }
+                result = mt5.order_send(request)
+                return bool(result and result.retcode == mt5.TRADE_RETCODE_DONE)
+    return False
+
+
+def manage_trailing_stops():
+    for pos in get_open_positions():
+        update_trailing_stop(pos)
 
 
 # ─────────────────────────────────────────────────────────────
-#  MAIN LOOP
+# MAIN STRATEGY LOOP
 # ─────────────────────────────────────────────────────────────
-def run_bot():
-    log.info("=" * 55)
-    log.info("  XAUUSD Scalper Bot v3 — Trend Filtered")
-    log.info(f"  Timeframe    : M5 (5 minute candles)")
-    log.info(f"  Max positions: {MAX_POSITIONS}")
-    log.info(f"  Kill switch  : {KILL_DRAWDOWN*100:.0f}% drawdown")
-    log.info(f"  Profit target: {DAILY_PROFIT_TGT*100:.0f}% daily")
-    log.info(f"  Martingale   : {'ON x' + str(MARTINGALE_MULT) if USE_MARTINGALE else 'OFF'}")
-    log.info(f"  TP / SL      : {TP_POINTS}pts / {SL_POINTS}pts")
-    log.info("=" * 55)
+def run_strategy() -> None:
+    global LAST_TRADE_TS, START_BALANCE
 
-    if not connect_mt5():
+    if MOCK_MODE:
+        log.warning("[MOCK MODE] No live orders will be sent. This is for local flow validation only.")
+
+    health = mt5_health_check(MOCK_MODE)
+    if not health["ok"]:
+        log.error("MT5 health check failed. Exiting before live order logic.")
         return
 
-    start_balance = mt5.account_info().balance
-    log.info(f"Starting balance: ${start_balance:.2f}")
-    log.info(f"Kill switch at : ${start_balance * (1 - KILL_DRAWDOWN):.2f}")
-    log.info(f"Profit target  : ${start_balance * (1 + DAILY_PROFIT_TGT):.2f}")
+    START_BALANCE = float(health["equity"])
+    log.info(f"Strategy ready. Starting equity=${START_BALANCE:.2f}")
 
     try:
         while True:
-            account  = mt5.account_info()
-            if account is None:
-                log.error("Lost MT5 connection. Retrying...")
-                time.sleep(5)
-                continue
+            time.sleep(POLL_INTERVAL_SEC)
 
-            balance  = account.balance
-            equity   = account.equity
-            open_pos = get_open_positions()
-            open_pnl = sum(p.profit for p in open_pos)
-            drawdown = max(0.0, (start_balance - equity) / start_balance)
-            profit   = (equity - start_balance) / start_balance
+            if MOCK_MODE:
+                account = SimpleNamespace(equity=START_BALANCE, balance=START_BALANCE)
+            else:
+                account = mt5.account_info()
+                if account is None:
+                    log.error("Session lost. Reinitializing MT5.")
+                    mt5.shutdown()
+                    if not mt5.initialize(path=MT5_PATH, login=MT5_LOGIN, password=MT5_PASSWORD, server=MT5_SERVER):
+                        log.error("MT5 reinitialization failed.")
+                        return
+                    continue
 
-            # ── Kill switch (uses equity — catches floating losses) ──
-            if drawdown >= KILL_DRAWDOWN:
-                log.warning(f"KILL SWITCH — DD {drawdown*100:.1f}% >= {KILL_DRAWDOWN*100:.0f}%")
-                close_all_positions("kill_switch")
-                log.warning("Bot STOPPED. Do not restart until you review the log.")
+            equity = float(getattr(account, "equity", START_BALANCE))
+            balance = float(getattr(account, "balance", START_BALANCE))
+            drawdown = max(0.0, (START_BALANCE - equity) / max(START_BALANCE, 1e-9))
+            if drawdown >= MAX_DAILY_DD:
+                log.warning(f"Daily drawdown cap triggered: {drawdown * 100:.2f}%")
+                close_all_positions("daily_drawdown")
                 break
 
-            # ── Daily profit target ───────────────────────────────
-            if profit >= DAILY_PROFIT_TGT and len(open_pos) == 0:
-                log.info(f"PROFIT TARGET HIT — {profit*100:.1f}% gained. Bot stopping.")
-                break
-
-            # ── Fetch data ────────────────────────────────────────
-            try:
-                df     = fetch_candles()
-                trend  = get_trend(df)
-                signal = generate_signal(df, trend)
-                last   = df.iloc[-1]
-            except Exception as e:
-                log.error(f"Data error: {e}")
-                time.sleep(LOOP_SLEEP)
+            if len(get_open_positions()) >= MAX_OPEN_POSITIONS:
+                manage_trailing_stops()
                 continue
 
-            log.info(
-                f"RSI={last['rsi']:.1f} | "
-                f"Trend={trend} | "
-                f"Signal={signal} | "
-                f"Pos={len(open_pos)}/{MAX_POSITIONS} | "
-                f"P&L=${open_pnl:.2f} | "
-                f"Bal=${balance:.2f} | "
-                f"DD={drawdown*100:.1f}%"
-            )
+            signal = evaluate_signal()
+            if signal is None:
+                continue
 
-            # ── Entry logic ───────────────────────────────────────
-            if signal != "WAIT" and should_add_grid_position(signal, open_pos):
-                level = len(open_pos)
-                lot   = calculate_lot_size(balance, level)
-                point = mt5.symbol_info(SYMBOL).point
-                tick  = mt5.symbol_info_tick(SYMBOL)
+            if time.time() - LAST_TRADE_TS < TRADE_COOLDOWN_SEC:
+                continue
 
-                log.info(f"Opening layer {level+1}/{MAX_POSITIONS} | {lot} lots | Trend: {trend}")
+            if signal.lot_size < MIN_TRADE_VALUE:
+                log.info(f"Signal rejected: lot too small ({signal.lot_size})")
+                continue
 
-                if signal == "BUY":
-                    entry = tick.ask
-                    place_order(mt5.ORDER_TYPE_BUY, lot,
-                                entry - SL_POINTS * point,
-                                entry + TP_POINTS * point)
-                else:
-                    entry = tick.bid
-                    place_order(mt5.ORDER_TYPE_SELL, lot,
-                                entry + SL_POINTS * point,
-                                entry - TP_POINTS * point)
+            if place_order(signal.signal, signal):
+                LAST_TRADE_TS = time.time()
+                log.info(f"TRADE LOG | side={signal.signal} | lot={signal.lot_size:.2f} | eq=${equity:.2f} | bal=${balance:.2f}")
 
-            time.sleep(LOOP_SLEEP)
+            manage_trailing_stops()
 
     except KeyboardInterrupt:
-        log.info("\nStopped by user (Ctrl+C)")
-        try:
-            if input("Close all positions? (y/n): ").strip().lower() == "y":
-                close_all_positions("manual_stop")
-        except Exception:
-            pass
+        log.info("User requested shutdown. Closing any active positions.")
+        close_all_positions("manual_stop")
     finally:
-        mt5.shutdown()
-        log.info("MT5 disconnected. Full history in scalper_bot_v3.log")
+        if not MOCK_MODE:
+            mt5.shutdown()
+        log.info("Strategy loop ended.")
 
 
 if __name__ == "__main__":
-    run_bot()
-    
+    run_strategy()
